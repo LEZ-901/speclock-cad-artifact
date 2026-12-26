@@ -1,0 +1,8 @@
+{
+  "files": {
+    "qwen3_8b_global_hybrid_top5_5rep.jsonl": "fe44d757c947d7ebc64b693950718d63affc8f052c7f32ad8c2b376ba09176dd",
+    "qwen3_8b_global_hybrid_top5_bootstrap.json": "c35f2fe9b57075c1ba44b3debf28389eb62daf24bb01a25b2666665ba8a805c1",
+    "qwen3_8b_global_hybrid_top20_5rep.jsonl": "4b79847dfa788eff2e6d8803caa83ed0d61cbad99e69b4604712be481cab5982",
+    "qwen3_8b_global_hybrid_top20_bootstrap.json": "0e13ad0f9ff1ffd725de439dc2c07f149b9eb44d18394ae7bc8dff9dfd4c83da"
+  }
+}

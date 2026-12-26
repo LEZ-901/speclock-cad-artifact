@@ -1,0 +1,8 @@
+{
+  "files": {
+    "llama3_8b_global_hybrid_top5_5rep.jsonl": "8f0780d8fb84cff8b1f3b16a74f761f1c864e76ff665e6f350bf947f2218998c",
+    "llama3_8b_global_hybrid_top5_bootstrap.json": "2af8555144fd0b8beb8b04470c5e9315adcac9c05c45663a9dafaf62db1e9444",
+    "llama3_8b_global_hybrid_top20_5rep.jsonl": "a117ca3befe72ff295934120323fbfd5e1b43dc0c5b8de404efb93263a72df54",
+    "llama3_8b_global_hybrid_top20_bootstrap.json": "414fff804bac3ab8cfcfbd609a306f617744f9679b41081d27fe0ac6fdc2c1c8"
+  }
+}

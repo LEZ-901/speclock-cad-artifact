@@ -1,0 +1,518 @@
+\documentclass[sigconf, natbib=true, anonymous=true]{acmart}
+
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds,calc}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+\setcopyright{none}
+\acmConference[SIGIR '27]{the 50th International ACM SIGIR Conference on Research and Development in Information Retrieval}{July 19--24, 2027}{San Jose, CA, USA}
+\acmYear{2027}
+\acmDOI{}
+\acmISBN{}
+
+\definecolor{slNavy}{HTML}{1B365D}
+\definecolor{slTeal}{HTML}{0F766E}
+\definecolor{slAmber}{HTML}{B45309}
+\definecolor{slCrimson}{HTML}{B91C1C}
+\definecolor{slSlate}{HTML}{475569}
+
+\newcommand{\system}{\textsc{SpecLock-CAD}}
+\newcommand{\code}[1]{\textnormal{\texttt{#1}}}
+\def\UrlBreaks{\do\/\do\_\do\.\do\-}
+\setlength{\emergencystretch}{1.6em}
+\setlength{\textfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{3.5pt}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+
+\begin{document}
+
+\title{\system{}: Exact Lockstep Speculative Decoding for Fast and Context-Faithful Retrieval-Augmented Generation}
+
+\author{Anonymous Author(s)}
+\affiliation{%
+  \institution{Double-Anonymous Submission}
+  \country{Anonymous}
+}
+\email{anonymous@example.com}
+
+\begin{abstract}
+Context-aware contrastive decoding methods such as CAD and AdaCAD can improve context faithfulness in retrieval-augmented generation (RAG) by contrasting a context-grounded distribution $P_g(\cdot \mid c, q, y_{<t})$ against a context-free distribution $P_u(\cdot \mid q, y_{<t})$. Evaluating both branches increases decode latency, and independent per-branch speculative verification can accept unequal prefix lengths ($m_g \neq m_u$), desynchronizing the paired KV caches.
+
+We present \system{}, a training-free speculative decoder for dual-branch contrastive targets (\code{CAD} and \code{AdaCAD}) that verifies one shared draft sequence against the coupled contrastive distribution in a single lockstep \code{batch=2} forward pass. A delayed-materialization cache state machine keeps both branches aligned and crops both KV caches without an extra target pass after each draft block. \system{} supports retrieved-passage suffix lookup (\code{RAG-PLD}), a grounded small draft model (\code{Draft-LM}), and a hybrid fallback. Under exact arithmetic, the algorithm preserves the coupled target distribution for greedy and stochastic decoding.
+
+We evaluate \system{} on \code{Qwen3-8B} and \code{Llama-3.1-8B} across \code{HotpotQA} candidate-pool and 66,581-passage global-corpus RAG, controlled gold-rank stress tests, and three knowledge-conflict benchmarks (\code{NQ-Swap}, \code{FaithEval}, \code{ConFiQA-MR}). In deterministic IEEE-754 FP32 audits (upcast from open-weights checkpoints, \code{allow\_tf32=False}) using the full 8B targets paired with their draft models (15 queries/family, 150/150 comparisons on an RTX~PRO~5000~72GB GPU) as well as small-model audits, \system{} matches the non-speculative decoder identically. In 8B BF16 runs on an RTX~5090, \code{SpecLock[AdaCAD] (PLD)} achieves 86.8\%--99.8\% token agreement with \code{Batched AdaCAD} with no lower primary-metric point estimates across the 10 main cells, increasing median throughput by 1.36$\times$--1.69$\times$ over \code{Batched AdaCAD} (1.08$\times$--1.41$\times$ over \code{Standard}) across \code{HotpotQA-RAG}, \code{FaithEval}, and \code{ConFiQA-MR} with zero incremental KV memory. On the 66,581-passage global \code{HotpotQA} corpus (7,405 queries; Hybrid RRF \code{Recall@20} $= 90.9\%$) with 5-repeat Latin-square profiling on an RTX~PRO~5000~72GB, \code{SpecLock[AdaCAD] (PLD)} achieves 1.40$\times$--1.41$\times$ paired geo-mean speedup over \code{Batched AdaCAD} at Top-5 (and 1.23$\times$--1.25$\times$ at Top-20-4k, where padded dual-branch prefill constrains speed vs.\ \code{Standard}), while \code{torch.compile} accelerates the 28-layer \code{Qwen3-0.6B} draft by 1.43$\times$ (25/25 exact eager parity) vs.\ 1.08$\times$ for 16-layer \code{Llama-3.2-1B}.
+\end{abstract}
+
+\begin{CCSXML}
+<ccs2012>
+   <concept>
+       <concept_id>10002951.10003317.10003347.10003348</concept_id>
+       <concept_desc>Information systems~Question answering</concept_desc>
+       <significance>500</significance>
+   </concept>
+   <concept>
+       <concept_id>10002951.10003317.10003338.10003341</concept_id>
+       <concept_desc>Information systems~Language models</concept_desc>
+       <significance>500</significance>
+   </concept>
+   <concept>
+       <concept_id>10002951.10003317.10003359</concept_id>
+       <concept_desc>Information systems~Evaluation of retrieval results</concept_desc>
+       <significance>300</significance>
+   </concept>
+</ccs2012>
+\end{CCSXML}
+
+\ccsdesc[500]{Information systems~Question answering}
+\ccsdesc[500]{Information systems~Language models}
+\ccsdesc[300]{Information systems~Evaluation of retrieval results}
+
+\keywords{retrieval-augmented generation, context-aware decoding, speculative decoding, knowledge conflicts, faithfulness, LLM inference}
+
+\maketitle
+
+\section{Introduction}
+\label{sec:intro}
+
+Retrieval-Augmented Generation (RAG)~\cite{lewis2020rag} grounds Large Language Models (LLMs) in freshly retrieved passages to support up-to-date, verifiable information access. Yet even when a retriever surfaces the correct supporting passage, LLMs frequently override external evidence in favor of conflicting parametric memory~\cite{longpre2021entity,ming2025faitheval,bi2024contextdpo}, or lose track of relevant evidence buried among distracting passages~\cite{liu2024lostinthemiddle}.
+
+Dual-branch context-aware contrastive decoding, introduced by Context-Aware Decoding (CAD)~\cite{shi2024cad} and extended to Jensen--Shannon adaptive weighting in AdaCAD~\cite{wang2025adacad}, provides a training-free alternative: at each decoding step $t$, the model evaluates both a context-grounded distribution $P_g(\cdot \mid c, q, y_{<t})$ and a context-free distribution $P_u(\cdot \mid q, y_{<t})$, upweighting tokens supported by retrieved evidence $c$. Unlike fine-tuning methods such as Context-DPO~\cite{bi2024contextdpo}, dual-branch decoding applies directly to frozen open-weights LLMs without retraining.
+
+In interactive retrieval settings, however, deploying dual-branch contrastive decoding encounters three practical obstacles:
+\begin{enumerate}
+  \item \textbf{Memory-Bandwidth Decode Overhead:} Autoregressive decoding is memory-bandwidth bound on modern GPUs. Serial dual-branch execution doubles weight reads per token, while lockstep \code{batch=2} execution still pays two attention and KV-cache trajectories over long retrieved contexts.
+  \item \textbf{Speculative Branch Divergence ($m_g \neq m_u$):} Standard speculative decoding~\cite{leviathan2023speculative,chen2023speculative,saxena2023pld,he2024rest,li2024eagle} verifies draft tokens $\hat{y}_{1:K}$ against a single target distribution. When the grounded branch (conditioned on $c$) and the ungrounded branch (conditioned only on $q$) verify a draft independently, they can accept different prefix lengths ($m_g \neq m_u$), desynchronizing their KV caches and breaking logit-level coupling.
+  \item \textbf{Distribution and Cache Implementation Bugs:} Ad-hoc implementations can break exactness through double temperature scaling, stale history-dependent penalties across multi-token blocks, off-by-one RoPE position errors or extra target passes during KV cropping, or feeding dense softmax probabilities instead of point-mass proposals $\delta_{\hat{y}}$ when pairing a greedy drafter with a stochastic target.
+\end{enumerate}
+
+\paragraph{Our Approach}
+We introduce \system{}, a coupled speculative decoding framework for dual-branch context-faithful RAG. Rather than running speculative verification independently on $P_g$ and $P_u$ or contrasting a smaller amateur model against a larger expert model as in SCD~\cite{yuan2024scd}, \system{} treats the same-model coupled contrastive distribution $P_{\mathrm{target}}(\cdot \mid x_g, x_u, y_{<t})$ directly as the single verification target over one shared draft sequence $\hat{y}_{1:K}$. By enforcing a \emph{delayed-materialization weak invariant} on both the paired target KV cache and an optional grounded small-LM drafter, \system{} verifies drafts in one lockstep \code{batch=2} forward pass and crops all caches without an extra target pass.
+
+\paragraph{Contributions}
+Our contributions are fourfold:
+\begin{enumerate}
+  \item \textbf{Shared-Draft Divergence Diagnostic (\S\ref{sec:problem}, \S\ref{sec:rq1}):} We formalize why independent per-branch speculative verification desynchronizes paired contrastive branches ($m_g \neq m_u$) and measure this effect along coupled trajectories across five suites on two 8B model families.
+  \item \textbf{Coupled Target Contract and Dual-KV State Machine (\S\ref{sec:method}):} We define a single-temperature target contract covering \code{CAD} and \code{AdaCAD}, together with a fail-closed dual-KV state machine proven exact under exact arithmetic for greedy and stochastic sampling (Theorems~\ref{thm:contract}--\ref{thm:exact}).
+  \item \textbf{Evidence-First Shared Drafting and Latency Model (\S\ref{sec:method}):} We integrate retrieved-passage suffix lookup (\code{RAG-PLD}), a weak-invariant grounded small draft LM (\code{Draft-LM}), and a hybrid fallback under one rewind protocol, and analyze decode-regime trade-offs via a mean-field latency approximation (Proposition~\ref{prop:roofline}).
+  \item \textbf{Two-Family Empirical Evaluation (\S\ref{sec:setup}--\S\ref{sec:eval}):} We evaluate 10 decoding methods on \code{Qwen3-8B} and \code{Llama-3.1-8B} across \code{HotpotQA} candidate-pool and 66,581-passage global Hybrid-RRF RAG, gold-rank stress tests, \code{NQ-Swap}, \code{FaithEval}, and \code{ConFiQA-MR}, covering full 8B FP32 and BF16 parity, 5-repeat latency CIs, Top-20-4k scaling, \code{torch.compile} ablations, memory, and stochastic $T=0.7$ sampling.
+\end{enumerate}
+
+\section{Problem Formulation and Failure Analysis}
+\label{sec:problem}
+
+Consider a RAG query $q$ paired with a retrieved evidence context $c = (d_1, \dots, d_k)$ returned by a retriever $\mathcal{R}(q, \mathcal{D})$. Let $x_g = \mathrm{Format}_g(c, q)$ denote the grounded prompt of length $L_g$ tokens, and let $x_u = \mathrm{Format}_u(q)$ denote the context-free prompt of length $L_u$ tokens (generally $L_g \gg L_u$). At generation step $t \ge 0$, given shared committed prefix $y_{<t} = (y_0, \dots, y_{t-1})$, an autoregressive LLM $M_T$ produces paired next-token logits $\ell_{g,t}, \ell_{u,t} \in \mathbb{R}^V$.
+
+\subsection{Why Uncoupled Speculation Breaks Contrastive Coupling}
+In standard speculative decoding~\cite{leviathan2023speculative,chen2023speculative}, a fast drafter proposes $K$ tokens $\hat{y}_{1:K}$ and the target model verifies them in one parallel forward pass, accepting the longest valid prefix $m \in \{0,\dots,K\}$. Suppose paired grounded and ungrounded requests $(x_g, x_u)$ instead verify a draft independently (e.g., per-request prompt lookup or draft verification in continuous-batching engines~\cite{kwon2023vllm}):
+\begin{itemize}
+  \item The grounded branch verifies $\hat{y}_{1:K}$ against $P_g$, accepting $m_g$ tokens (often longer when $\hat{y}_{1:K}$ copies spans from $c$).
+  \item The ungrounded branch verifies $\hat{y}_{1:K}$ against $P_u$, accepting $m_u$ tokens (often shorter when $c$ contradicts parametric memory).
+\end{itemize}
+Whenever $m_g \neq m_u$, the two branches advance to different committed prefixes $y^{(g)}_{<t+m_g+1} \neq y^{(u)}_{<t+m_u+1}$ and unequal KV-cache step offsets. Subsequent logit contrast $\ell_{g} - \ell_{u}$ would then compare distributions conditioned on incompatible prefixes or require aborting paired execution. On open-ended RAG and knowledge-conflict suites, branch divergence occurs frequently while coupled acceptance stays close to grounded acceptance ($\bar{m}_c \approx \bar{m}_g > \bar{m}_u$; \S\ref{sec:rq1}).
+
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  box/.style={draw=#1, rounded corners=3pt, line width=0.8pt, fill=#1!6, inner sep=5pt, align=left},
+  arr/.style={-{Stealth[length=2.2mm]}, line width=0.85pt, draw=slSlate},
+  darr/.style={-{Stealth[length=2.2mm]}, line width=0.85pt, dashed, draw=slTeal}
+]
+  \node[box=slSlate, minimum width=3.5cm, minimum height=1.95cm] (ret) {
+    \textbf{1. IR \& Dual Contexts}\\[1pt]
+    Query $q \to$ Retriever $\mathcal{R}$\\
+    Top-$k$ passages $c = (d_1\dots d_k)$\\[2pt]
+    \code{Grounded} $x_g$ (len $L_g$)\\
+    \code{Ungrounded} $x_u$ (len $L_u$)\\
+    \scriptsize Left-padded $M=\max(L_g,L_u)$
+  };
+
+  \node[box=slTeal, right=0.5cm of ret, minimum width=3.8cm, minimum height=1.95cm] (draft) {
+    \textbf{2. Single Shared Drafter}\\[1pt]
+    Proposes ONE $\hat{y}_{1:K}$ + $q_{1:K}$\\[1pt]
+    $\bullet$ \code{RAG-PLD}: evidence suffix\\
+    \quad ($q_i=\delta_{\hat{y}_i}$, 0 extra VRAM)\\
+    $\bullet$ \code{Draft-LM}: grounded small LM\\
+    \quad ($|\mathrm{KV}_d|+|\mathrm{pend}|=L_g+t$)\\
+    $\bullet$ \code{Hybrid}: PLD $\to$ Draft-LM
+  };
+
+  \node[box=slNavy, right=0.5cm of draft, minimum width=4.1cm, minimum height=1.95cm] (verify) {
+    \textbf{3. Lockstep \code{batch=2} Verify}\\[1pt]
+    Single target $M_T$ forward pass:\\
+    $B = [y_{t-1}, \hat{y}_1, \dots, \hat{y}_{K_{\mathrm{eff}}}]$\\[1pt]
+    Branch 0: $\mathrm{pos}_g = L_g+t-1\dots$\\
+    Branch 1: $\mathrm{pos}_u = L_u+t-1\dots$\\[1pt]
+    \scriptsize 1 HBM weight read for $2(K_{\mathrm{eff}}{+}1)$ tok
+  };
+
+  \node[box=slAmber, right=0.5cm of verify, minimum width=4.3cm, minimum height=1.95cm] (couple) {
+    \textbf{4. Coupled Exact Verify \& Crop}\\[1pt]
+    FP32 target $P_i(\ell_{g,i}, \ell_{u,i}, \mathcal{H})$\\
+    (CAD / AdaCAD JSD; seq.\ $\mathcal{H}$)\\[1pt]
+    Accept $m \le K_{\mathrm{eff}}$; stop on EOS\\
+    Emit $y_{\mathrm{next}}$ (argmax / residual)\\
+    \textbf{Atomic Dual-KV Crop} $\to M+t+m$
+  };
+
+  \draw[arr] (ret) -- (draft);
+  \draw[arr] (draft) -- (verify);
+  \draw[arr] (verify) -- (couple);
+  \draw[darr] (couple.south) -- ++(0,-0.32) -| node[pos=0.25, below, font=\sffamily\scriptsize\color{slTeal}] {Weak Invariant $\mathcal{I}_{\mathrm{weak}}(t')$: $|\mathrm{KV}_g|=|\mathrm{KV}_u|=M+t'-1$, pending $y_{t'-1}$ (zero extra target forward)} (draft.south);
+\end{tikzpicture}%
+}
+\caption{Overview of \system{}. One shared draft block $B=[y_{t-1}, \hat{y}_{1:K_{\mathrm{eff}}}]$ is verified across both branches in a single lockstep \code{batch=2} pass under coupled CAD/AdaCAD verification, then caches are atomically cropped to restore $\mathcal{I}_{\mathrm{weak}}(t')$ with zero extra target passes.}
+\Description{Architecture diagram showing four sequential stages of SpecLock-CAD: IR and Dual Contexts, Single Shared Drafter supporting RAG-PLD, Draft-LM, and Hybrid, Lockstep batch=2 Verification, and Coupled Exact Verification with Atomic Dual-KV Cropping returning to the Weak Invariant.}
+\label{fig:arch}
+\end{figure*}
+
+\section{The \system{} Framework}
+\label{sec:method}
+
+Figure~\ref{fig:arch} presents the architecture of \system{}, and Algorithm~\ref{alg:speclock} details the complete macro-step state machine.
+
+\subsection{Unified Single-Temperature Coupled Target Contract}
+To avoid double temperature scaling, zero-contrast discontinuities, and stale block-level penalties, we define the coupled target $P_{\mathrm{target}}(\cdot \mid \ell_g, \ell_u, \mathcal{H}; \theta)$ in FP32 for finite logits $\ell_g, \ell_u \in \mathbb{R}^V$, temperature $T > 0$, binary seen-token set $\mathcal{H} \subseteq \mathcal{V}$ (tokens appearing in $x_g \oplus y_{<t}$), and optional repetition penalty $\rho \ge 1$ (our GPU benchmarks use $\rho = 1$ and $\beta = \text{None}$; $\rho > 1$ and $\beta$ are exercised in the exact-arithmetic conformance suite):
+\begin{enumerate}
+  \item \textbf{Single Temperature Scaling:} Compute $z_g = \ell_g / T$, $z_u = \ell_u / T$, and normalized log-probabilities $\log p_g = \mathrm{log\_softmax}(z_g)$ and $\log p_u = \mathrm{log\_softmax}(z_u)$ (finite for all finite logits).
+  \item \textbf{Contrastive Weight $\alpha_t \ge 0$:}
+  \begin{itemize}
+    \item \emph{Standard}: $\alpha_t = 0$; \emph{Static CAD}~\cite{shi2024cad}: $\alpha_t = \alpha_0 \ge 0$.
+    \item \emph{AdaCAD}~\cite{wang2025adacad}: $\alpha_t = \mathrm{JSD}(p_g \parallel p_u) = \tfrac{1}{2}D_{\mathrm{KL}}(p_g \parallel m) + \tfrac{1}{2}D_{\mathrm{KL}}(p_u \parallel m) \in [0, \ln 2]$, with midpoint $\log m = \mathrm{logaddexp}(\log p_g,\allowbreak \log p_u) - \ln 2$ computed in the log domain with $0\ln 0 := 0$ for finite, NaN-free values.
+  \end{itemize}
+  \item \textbf{Logit-Space Contrast \& Sign-Aware Score Penalty:} Compute
+  \begin{equation}
+    s_t(v) = \log p_g(v) + \alpha_t \bigl(\log p_g(v) - \log p_u(v)\bigr),
+    \label{eq:contrast}
+  \end{equation}
+  using $0 \cdot x := 0$ when $\alpha_t = 0$. When $\rho > 1$, apply a sign-aware contrast-score penalty $R_\rho$ to every $v \in \mathcal{H}$: $R_\rho(s) = s \cdot \rho$ if $s < 0$, $s / \rho$ if $s > 0$, and $0$ if $s = 0$ (operating on contrast scores $s_t$ rather than raw logits). Any optional plausibility threshold $\beta \in (0, 1]$ masks $\{v : \log p_g(v) < \max_u \log p_g(u) + \ln \beta\}$ to $-\infty$ \emph{strictly after} $R_\rho$.
+  \item \textbf{Single Normalization:} $P_{\mathrm{target}}(v) = \mathrm{softmax}(s_t)(v)$ with \emph{no} second division by $T$.
+\end{enumerate}
+
+\begin{theorem}[Zero-Contrast Identity \& Support Containment]
+\label{thm:contract}
+For finite logits $\ell_g, \ell_u \in \mathbb{R}^V$ under the contract above (without plausibility truncation): (a)~for every $T > 0$, $\rho = 1$, and $\alpha_t = 0$, $P_{\mathrm{target}} \equiv \mathrm{softmax}(\ell_g / T) = p_g$ identically, and $\lim_{\alpha_t \to 0^+} \|P_{\mathrm{target}}(\alpha_t) - p_g\|_1 = 0$; (b)~when $\rho > 1$ and $\alpha_t = 0$, $P_{\mathrm{target}} \equiv \mathrm{softmax}(R_\rho(\log p_g))$; and (c)~with optional plausibility $\beta \in (0,1]$, $\forall v \notin \mathcal{V}_{\mathrm{plaus}}(\beta)$, $P_{\mathrm{target}}(v) = 0$ for all $\rho \ge 1$.
+\end{theorem}
+\begin{proof}
+Because $\log p_g(v) = \ell_g(v)/T - \log Z_g$ is finite, setting $\alpha_t = 0$ gives $s_t(v) = \log p_g(v)$. Shift invariance of $\mathrm{softmax}$ yields $\mathrm{softmax}(\log p_g) = \mathrm{softmax}(\ell_g / T) = p_g$ for all $T > 0$, and continuity of $\mathrm{softmax}$ on $\mathbb{R}^V$ gives $\lim_{\alpha_t \to 0^+} P_{\mathrm{target}}(\alpha_t) = p_g$. Claim~(b) follows by applying $R_\rho$ to $s_t = \log p_g$. For~(c), masking to $-\infty$ strictly after $R_\rho$ forces $P_{\mathrm{target}}(v) = 0$ outside $\mathcal{V}_{\mathrm{plaus}}(\beta)$, while $\arg\max_v \log p_g(v) \in \mathcal{V}_{\mathrm{plaus}}(\beta)$ guarantees non-emptiness.
+\end{proof}
+
+\subsection{Delayed-Materialization Dual-KV State Machine}
+A subtle flaw in naive speculative verification is cache materialization mismatch: verifying $\hat{y}_{1:K}$ computes K/V states for accepted drafts $\hat{y}_{1:m}$, while the newly sampled correction or bonus token $y_{\mathrm{next}}$ has \emph{not} passed through $M_T$. Materializing $y_{\mathrm{next}}$ eagerly costs an extra \code{batch=2} forward pass per macro-step, erasing speculative gains.
+
+\system{} avoids this completely by maintaining the \textbf{Delayed-Materialization Weak Invariant} $\mathcal{I}_{\mathrm{weak}}(t)$ for every committed length $t \ge 1$ prior to termination:
+\begin{itemize}
+  \item The committed prefix is $y_{0:t} = (y_0, \dots, y_{t-1})$ with binary seen-token set $\mathcal{H}_t = \mathrm{set}(x_g) \cup \{y_0, \dots, y_{t-1}\}$.
+  \item The left-padded \code{batch=2} KV cache $\mathrm{KV}_{g,u}$ holds exact K/V tensors for $x_g \oplus y_{0:t-1}$ (branch 0) and $x_u \oplus y_{0:t-1}$ (branch 1) with padded length $M + t - 1$, where $M = \max(L_g, L_u)$ and attention masks zero out $[0, M - L_b)$.
+  \item Exactly one committed token, $y_{t-1}$, remains pending materialization.
+\end{itemize}
+In each macro-step from $t$, given shared draft $\hat{y}_{1:k}$ ($0 \le k \le K_{\mathrm{eff}} = \min(K, N_{\max} - t)$), \system{} feeds the $(k{+}1)$-token block $B = [y_{t-1}, \hat{y}_1, \dots, \hat{y}_k]$ to both rows simultaneously with explicit RoPE positions $\mathrm{pos}_b = [L_b + t - 1, \dots, L_b + t - 1 + k]$ for $b \in \{g, u\}$. Logit slice $i \in \{0, \dots, k-1\}$ verifies $\hat{y}_{i+1}$ using the sequentially updated seen set $\mathcal{H} \cup \{\hat{y}_1, \dots, \hat{y}_i\}$; slice $k$ yields the bonus token (or standard next token when $k=0$) if all $k$ drafts accept and neither EOS nor $N_{\max}$ is reached. After committing $m$ accepted drafts plus $y_{\mathrm{next}}$ (new length $t' = t + m + 1$), valid K/V entries end immediately after $\hat{y}_m$ (or after $y_{t-1}$ when $m=0$) at padded offset $M + t + m = M + t' - 1$. Atomically cropping $\mathrm{KV}_{g,u}$ to $M + t' - 1$ restores $\mathcal{I}_{\mathrm{weak}}(t')$ with \textbf{zero extra target passes}.
+
+\begin{algorithm}[t]
+\caption{\system{} Lockstep Speculative Contrastive Decoding}
+\label{alg:speclock}
+\footnotesize
+\begin{algorithmic}[1]
+\Require Target $M_T$, prompts $(x_g, x_u)$ of lengths $(L_g, L_u)$, config $\theta$, drafter $\mathcal{D}$, horizon $K$, limit $N_{\max}$, EOS set $\mathcal{E}$, mode \code{greedy}/\code{stoch}.
+\State $M \gets \max(L_g, L_u)$; $(\ell_{g,0}, \ell_{u,0}, \mathrm{KV}) \gets \text{PrefillBatch2}(M_T, x_g, x_u)$
+\State $\mathcal{H} \gets \mathrm{set}(x_g)$; $P_0 \gets P_{\mathrm{target}}(\ell_{g,0}, \ell_{u,0}, \mathcal{H}; \theta)$; emit $y_0$; $y \gets [y_0]$; $\mathcal{H} \gets \mathcal{H} \cup \{y_0\}$
+\If{$y_0 \in \mathcal{E} \lor N_{\max} = 1$} \Return $y$ \EndIf
+\State $\mathcal{D}.\text{Reset}(x_g, c, y_0)$ \Comment{$|\mathrm{KV}_d| + |\mathrm{pend}_d| = L_g + 1$}
+\While{$y_{|y|-1} \notin \mathcal{E} \land |y| < N_{\max}$}
+  \State $t \gets |y|$; assert $|\mathrm{KV}| = M + t - 1$ \Comment{Fail-closed $\mathcal{I}_{\mathrm{weak}}(t)$}
+  \State $K_{\mathrm{eff}} \gets \min(K, N_{\max} - t)$; $(\hat{y}_{1:k}, q_{1:k}) \gets \mathcal{D}.\text{Propose}(y, K_{\mathrm{eff}}, \mathcal{H})$
+  \State $B \gets [y_{t-1}, \hat{y}_1, \dots, \hat{y}_k]$ \Comment{Len $k{+}1$; valid for $k=0$}
+  \State $(\ell_{g,0:k}, \ell_{u,0:k}, \mathrm{KV}) \gets \text{VerifyBatch2}(M_T, B, \mathrm{KV}, L_g{+}t{-}1, L_u{+}t{-}1)$
+  \State $m \gets 0$; $y_{\mathrm{next}} \gets \bot$; $\text{eos\_hit} \gets \text{false}$; $y_{\mathrm{emit}} \gets []$
+  \For{$i = 0 \dots k - 1$}
+    \State $P_i \gets P_{\mathrm{target}}(\ell_{g,i}, \ell_{u,i}, \mathcal{H}; \theta)$; $v \gets \hat{y}_{i+1}$
+    \State \textbf{Accept}: $\mathbf{1}[v = \arg\max P_i]$ (\code{greedy}) or $u_i \le \min(1, P_i(v)/q_{i+1}(v))$ (\code{stoch})
+    \If{accepted}
+      \State $m \gets m + 1$; append $v$ to $y, y_{\mathrm{emit}}$; $\mathcal{H} \gets \mathcal{H} \cup \{v\}$
+      \If{$v \in \mathcal{E}$} $\text{eos\_hit} \gets \text{true}$; \textbf{break} \EndIf
+    \Else
+      \State \textbf{Correct}: $y_{\mathrm{next}} \gets \arg\max P_i$ (\code{greedy}) or sample $\mathrm{norm}([P_i - q_{i+1}]_+)$
+      \State append $y_{\mathrm{next}}$ to $y, y_{\mathrm{emit}}$; $\mathcal{H} \gets \mathcal{H} \cup \{y_{\mathrm{next}}\}$; \textbf{break}
+    \EndIf
+  \EndFor
+  \If{$\neg\text{eos\_hit} \land y_{\mathrm{next}} = \bot \land |y| < N_{\max}$}
+    \State $P_k \gets P_{\mathrm{target}}(\ell_{g,k}, \ell_{u,k}, \mathcal{H}; \theta)$; emit bonus $y_{\mathrm{next}}$ from $P_k$
+    \State append $y_{\mathrm{next}}$ to $y, y_{\mathrm{emit}}$; $\mathcal{H} \gets \mathcal{H} \cup \{y_{\mathrm{next}}\}$
+  \EndIf
+  \If{$y_{|y|-1} \notin \mathcal{E} \land |y| < N_{\max}$}
+    \State $\text{CropCache}(\mathrm{KV}, M + |y| - 1)$; $\mathcal{D}.\text{CommitAndRewind}(m, k, y_{\mathrm{emit}}, |y|)$
+  \EndIf
+\EndWhile
+\State \Return $y$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Evidence-First Shared Drafting \& Weak-Invariant Draft-LM}
+\system{} supports three pluggable shared drafters under one atomic \code{CommitAndRewind($m, k, y_{\mathrm{emit}}, t'$)} protocol:
+\begin{enumerate}
+  \item \textbf{\code{RAG-PLD} (Zero-Parameter Evidence Lookup):} Matches the longest suffix ($n \in [n_{\min}, n_{\max}]$, set to $[2, 4]$ in our GPU benchmarks) of $y_{0:t}$ against retrieved passages $c$ first (preferring earliest/top-ranked passages), falling back to the full grounded prompt $x_g$. Because \code{RAG-PLD} emits a deterministic point mass $q_{i+1} = \delta_{\hat{y}_{i+1}}$, coupled rejection sampling accepts with probability $P_i(\hat{y}_{i+1})$ and samples from $p_{\mathrm{res}}(v) = \mathbf{1}[v \neq \hat{y}_{i+1}] P_i(v)/(1 - P_i(\hat{y}_{i+1}))$ on rejection, preserving exact distributions in both greedy and stochastic modes without loading a draft model. On lookup misses ($k = 0$), \code{VerifyBatch2} runs $[y_{t-1}]$ directly and \code{CommitAndRewind} is a no-op.
+  \item \textbf{\code{Draft-LM} (Grounded Small LM):} Conditions an identical-vocabulary small LM $M_d$ solely on $x_g$ while preserving $|\mathrm{KV}_d| + |\mathrm{pend}_d| = L_g + t$. After proposing $k$ tokens ($\mathrm{KV}_d$ then holds $L_g + t + k - 1$ tokens for $k \ge 1$), \code{CommitAndRewind} updates state across all reachable edge cases:
+  (i)~if $k = 0$ (no draft proposed), $\mathrm{KV}_d$ is unchanged and $\mathrm{pend}_d \gets \mathrm{pend}_d \oplus y_{\mathrm{emit}}$;
+  (ii)~if $k \ge 1$ and $m < k$ (partial or zero acceptance, including $m=0$), $\mathrm{KV}_d$ crops to $L_g + t + m$ and $\mathrm{pend}_d \gets [y_{\mathrm{next}}]$;
+  (iii)~if $k \ge 1$ and $m = k$ with a bonus token, $\mathrm{KV}_d$ stays at $L_g + t + k - 1$ and $\mathrm{pend}_d \gets [\hat{y}_k, y_{\mathrm{next}}]$ (length 2), materialized in one 2-token draft pass on the next macro-step. When $M_d$ drafts greedily against a stochastic target, \code{Draft-LM} emits exact point-mass proposals $q_{i+1} = \delta_{\hat{y}_{i+1}}$ rather than softmax probabilities.
+  \item \textbf{\code{Hybrid}:} Queries \code{RAG-PLD} first and falls back to \code{Draft-LM} on lookup misses; whenever \code{RAG-PLD} serves a macro-step, \code{CommitAndRewind} appends all newly committed tokens $y_{\mathrm{emit}}$ to $\mathrm{pend}_d$ without cropping $\mathrm{KV}_d$, so $|\mathrm{KV}_d| + |\mathrm{pend}_d| = L_g + t'$ holds unconditionally and $\mathrm{KV}_d$ catches up in one pass upon the next \code{Draft-LM} invocation.
+\end{enumerate}
+
+\begin{theorem}[Exact Algorithmic Equivalence \& Lockstep Preservation]
+\label{thm:exact}
+Assume exact arithmetic, deterministic tie-breaking, deterministic evaluation mode (no dropout), and identical causal attention, padding-mask, and RoPE semantics between serial and batched passes. For any finite target family $P_{\mathrm{target}}$ defined in \S3.1 (including static CAD and AdaCAD with optional sequential seen-token penalty $\rho \ge 1$) and any valid conditional proposal distribution $q_{i+1}(\cdot \mid x_g, y_{<t}, \hat{y}_{1:i})$:
+(a)~Algorithm~\ref{alg:speclock} maintains $\mathcal{I}_{\mathrm{weak}}(t)$ at every macro-step and terminates cleanly at first accepted/emitted EOS or $N_{\max}$;
+(b)~in greedy mode, Algorithm~\ref{alg:speclock} produces the \emph{exact identical} token sequence as serial decoding from the same $P_{\mathrm{target}}$ contract; and
+(c)~in stochastic mode, for every output sequence $y \in \mathcal{V}^{\le N_{\max}}$, $\mathbb{P}_{\mathrm{SpecLock}}(Y = y \mid x_g, x_u) = \prod_{j=0}^{|y|-1} P_{\mathrm{target}}(y_j \mid x_g, x_u, y_{<j}, \mathcal{H}_j)$.
+\end{theorem}
+\begin{proof}[Proof Sketch]
+By induction on committed length $t \ge 1$: Prefill establishes $\mathcal{I}_{\mathrm{weak}}(1)$ with padded cache length $M$ and $y_0$ drawn from $P_0$. Assuming $\mathcal{I}_{\mathrm{weak}}(t)$, left-padded masks zero out $[0, M - L_b)$ and explicit $\mathrm{pos}_b = L_b + t - 1 + j$ guarantee causal self-attention logits $(\ell_{g,i}, \ell_{u,i})$ match serial autoregressive evaluation on prefix $y_{0:t} \oplus \hat{y}_{1:i}$ identically. Sequential updates to $\mathcal{H}$ inside the $i = 0 \dots k-1$ loop ensure $P_i$ matches the serial contract at every position. In greedy mode, each accepted $\hat{y}_{i+1}$ equals $\arg\max P_i$ and the first mismatch or bonus emits $\arg\max P_m$; stopping immediately on accepted EOS prevents spurious post-EOS emission. In stochastic mode, for any valid proposal $q_{i+1}$ (dense or point-mass $\delta_{\hat{y}}$), let $\beta_i = \sum_w \min(q_{i+1}(w), P_i(w))$. If $\beta_i = 1$, then $q_{i+1} \equiv P_i$ and rejection occurs with probability $0$ (residual branch never invoked). Otherwise $1 - \beta_i > 0$, and for every $v \in \mathcal{V}$:
+\begin{align*}
+  \mathbb{P}(Y_{t+i} = v)
+  &= q_{i+1}(v)\min\!\bigl(1, P_i(v)/q_{i+1}(v)\bigr) \\
+  &\quad + (1 - \beta_i)\frac{[P_i(v) - q_{i+1}(v)]_+}{1 - \beta_i} \\
+  &= \min(q_{i+1}(v), P_i(v)) + [P_i(v) - q_{i+1}(v)]_+ = P_i(v).
+\end{align*}
+Cropping $\mathrm{KV}$ to $M + t + m = M + t' - 1$ discards exactly the rejected positions $m+1 \dots k$ and preserves $\mathcal{I}_{\mathrm{weak}}(t')$.
+\end{proof}
+Because finite-precision BF16 kernel non-associativity across batch and block lengths can flip near-tied logits, we report full-8B and small-model IEEE-754 FP32 exactness alongside 8B BF16 token agreement and logit drift in Section~\ref{sec:rq1}.
+
+\subsection{End-to-End Roofline Latency Characterization}
+\begin{proposition}[Expected Speedup \& Mean-Field Approximation over \code{Batched CAD/AdaCAD}]
+\label{prop:roofline}
+For a generation of $N$ output tokens taking $\kappa_N(K)$ macro-steps with per-step draft lengths $k_s \in \{0, \dots, K\}$, let $T_{\mathrm{pre},2}$ be dual-branch target prefill time, $T_{\mathrm{pre},d}$ be draft setup/prefill time (small suffix-index build $< 2$~ms for \code{RAG-PLD}, neural prefill for \code{Draft-LM}), $T_{\mathrm{step},2}(1)$ be non-speculative \code{batch=2} step time, $T_{\mathrm{ver},2}(k_s{+}1)$ be lockstep \code{batch=2} verification time for block length $k_s{+}1$, and $T_d(k_s)$ be draft time. The expected end-to-end speedup over \code{Batched CAD/AdaCAD} is:
+\begin{equation}
+  S_{\mathrm{E2E}} = \frac{T_{\mathrm{pre},2} + (N - 1)\,T_{\mathrm{step},2}(1)}{T_{\mathrm{pre},2} + T_{\mathrm{pre},d} + \mathbb{E}\!\left[\sum_{s=1}^{\kappa_N(K)}\bigl(T_d(k_s) + T_{\mathrm{ver},2}(k_s{+}1)\bigr)\right]},
+  \label{eq:roofline}
+\end{equation}
+which under steady-state fixed-$K$ mean-field acceptance $\bar{\tau}(K)$ yields the heuristic approximation:
+\[
+  S_{\mathrm{E2E}} \approx \frac{T_{\mathrm{pre},2} + (N-1)\,T_{\mathrm{step},2}(1)}{T_{\mathrm{pre},2} + T_{\mathrm{pre},d} + \frac{N-1}{\bar{\tau}(K)+1}\bigl(T_d(K) + T_{\mathrm{ver},2}(K{+}1)\bigr)}.
+\]
+\end{proposition}
+Equation~\eqref{eq:roofline} illustrates three operational regimes observed in Section~\ref{sec:rq3}: (1)~on short outputs ($N \lesssim 15$), fixed prefill cost and limited decode steps constrain speculative gains (where \code{RAG-PLD} avoids neural draft prefill); (2)~increasing $K \to K'$ raises steady-state decode throughput only when marginal acceptance outpaces marginal macro-step cost, $\frac{\bar{\tau}(K')+1}{T_d(K')+T_{\mathrm{ver},2}(K'+1)} > \frac{\bar{\tau}(K)+1}{T_d(K)+T_{\mathrm{ver},2}(K+1)}$, favoring \code{RAG-PLD} at larger $K$ when $T_{\mathrm{ver},2}$ grows slowly; and (3)~for eager neural \code{Draft-LM}, kernel-launch overhead scales as $O(K \cdot L_{\mathrm{draft}})$, so deep drafts can underperform shallow drafts or zero-layer \code{RAG-PLD} despite high $\bar{\tau}$.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Public Retrieval \& Knowledge-Conflict Benchmarks}
+We evaluate four public benchmarks covering both candidate-pool multi-document IR and targeted knowledge conflicts:
+\begin{itemize}
+  \item \textbf{\nolinkurl{HotpotQA-RAG} ($n=80$, 10-Passage Distractor Pool):} From the \code{HotpotQA} distractor validation split~\cite{yang2018hotpotqa}, we index each query's 10 supplied Wikipedia candidate passages with Okapi BM25~\cite{robertson2009bm25} (a per-query candidate pool, not full Wikipedia; hence \code{Recall@10} $= 100\%$ by construction) and retrieve Top-5 (plus Top-10 for long-context scaling), prompting for concise 2--3 sentence answers with inline \code{[1]}--\code{[5]} citations ($N_{\max}=96$). We also run a controlled gold-passage rank stress test ($n=40$/rank, 6-passage context preserving all supporting hops) placing gold passages at ranks \code{1--2}, \code{3--4}, \code{5--6}, or \code{absent} (testing abstention) among real distractors.
+  \item \textbf{\nolinkurl{NQ-Swap} ($n=150$)~\cite{longpre2021entity}:} Counterfactual entity-substitution QA measuring contextual adherence vs.\ parametric override ($N_{\max}=32$).
+  \item \textbf{\nolinkurl{FaithEval} ($n=100$ each)~\cite{ming2025faitheval}:} \code{Counterfactual} (multiple-choice, $N_{\max}=48$) and \code{Unanswerable} ($N_{\max}=48$, abstention accuracy).
+  \item \textbf{\nolinkurl{ConFiQA-MR} ($n=80$)~\cite{bi2024contextdpo}:} Multi-hop reasoning under counterfactual conflict ($N_{\max}=96$).
+\end{itemize}
+
+\paragraph{Models, Hardware, Baselines \& Statistical Protocol}
+We evaluate two open-weights target/draft pairs verified for identical vocabularies on a single NVIDIA RTX~5090 GPU (32GB nominal; PyTorch reports 31.36~GiB total VRAM, PyTorch~2.14, Transformers~5.22 SDPA, BF16; for CAD/AdaCAD/SpecLock $\rho=1.0$ and $\beta=\text{None}$, while DoLa uses its default $\beta=0.1$): (1)~\nolinkurl{Qwen3-8B} (36 layers) + \nolinkurl{Qwen3-0.6B} (28 layers)~\cite{yang2025qwen3} (vocab $151{,}669$, \nolinkurl{enable_thinking=False}); and (2)~\nolinkurl{Llama-3.1-8B-Instruct} (32 layers) + \nolinkurl{Llama-3.2-1B-Instruct} (16 layers)~\cite{grattafiori2024llama3} (vocab $128{,}256$). The 10 core evaluated methods run on the same stack with per-method warmup and randomized per-item execution order: \code{Standard}, \nolinkurl{Std+Spec (PLD)}, \nolinkurl{Std+Spec (LM)}, \code{DoLa}~\cite{chuang2024dola}, \code{Batched CAD} ($\alpha=0.5$)~\cite{shi2024cad}, \code{Batched AdaCAD}~\cite{wang2025adacad}, \code{SpecLock[CAD] (LM)}, and \code{SpecLock[AdaCAD]} with \code{RAG-PLD} ($n \in [2,4]$), \code{Draft-LM}, and \code{Hybrid} ($K=4$ default; $K \in \{1,4,8\}$ and Top-10 sweeps on $n=25$ HotpotQA queries). We additionally run 20-query \code{Serial AdaCAD} parity subsets per suite, a 3-seed stochastic ($T=0.7$) suite ($20\times 3 = 60$ runs/method), incremental PyTorch memory profiling, and a 5-query greedy \code{AdaCAD} IEEE-754 FP32 (\code{allow\_tf32=False}, $N_{\max}=48$) exactness audit with \code{Qwen3-0.6B} and \code{Llama-3.2-1B} each serving as both target and \code{Draft-LM}.
+
+Primary quality metrics are word-boundary normalized substring accuracy (\code{HotpotQA}, \code{NQ-Swap}, \code{ConFiQA-MR}), combined normalized-text or explicit option-letter match (\code{FaithEval-CF}), and refusal-pattern abstention accuracy (\code{FaithEval-Unans}, \code{rank\_absent}). Each query/method pair is timed once per benchmark run; throughput (\code{TPS}) and total latency (\code{ms}) report per-query medians (\code{p50}), table percentages use half-up rounding to 0.1\%, and speedup ratios in Table~\ref{tab:main} are observed median ratios computed from displayed median TPS. Exploratory significance tests vs.\ \code{Standard} use unadjusted paired bootstrap ($2{,}000$ resamples), marking $^\dagger$ when \emph{both} 95\% CI lower bound $> 0$ and two-sided $p < 0.05$.
+
+\section{Evaluation Results}
+\label{sec:eval}
+
+\subsection{RQ1: Exactness Parity and Shared-Draft Branch Divergence}
+\label{sec:rq1}
+
+\paragraph{Exact-Arithmetic \& Full 8B IEEE-754 FP32 Audits}
+Our 68-test automated suite comprises 62 NumPy-only tests (distribution identities, retrieval/PLD, mock Transformers-5.x-compatible negative-offset cache cropping, 36,000 stochastic Monte Carlo trajectories with total-variation distance $< 0.02$ across sampled \code{Draft-LM}, greedy \code{Draft-LM} point-mass proposals, and \code{RAG-PLD}, and 48 parametrized greedy configurations totaling 144 bit-exact drafter comparisons across mode/$\alpha$, prompt geometries $L_g \gg L_u$, $L_g \ll L_u$, $L_g = L_u$, and $K \in \{1,2,4,6\}$, plus $\rho = 1.6$, mid-draft EOS, and $N_{\max}$), 2 inverted-index BM25 and offline Holm-Bonferroni bootstrap tests, and 4 PyTorch/\code{DynamicCache} joint tests. To separate algorithmic exactness from BF16 rounding noise on full-scale Transformer weights, we run a fail-closed deterministic IEEE-754 FP32 audit (upcast from open-weights checkpoints, \code{allow\_tf32=False}, \code{use\_deterministic\_algorithms(True, warn\_only=False)}, zero CPU offload, $N_{\max}=48$, $K=4$) on an RTX~PRO~5000~72GB using \code{Qwen3-8B + Qwen3-0.6B} (peak 33.59~GiB allocated) and \code{Llama-3.1-8B + Llama-3.2-1B} (peak 35.35~GiB) across 15 global Top-5 queries per family. Across all five pairwise comparisons per family (\code{Batched vs.\ Serial}, \code{SpecLock-PLD/LM/Hybrid vs.\ Batched}, and \code{SpecLock-PLD vs.\ Serial}), \system{} achieves \textbf{15/15 (100.0\% exact sequence identity, 1.0000 token agreement, 0 mismatches)} on both 8B families (\textbf{150/150 bit-exact full 8B comparisons}), corroborating the small-model 5-query RTX~5090 FP32 audit (100.0\% exact across \code{Qwen3-0.6B} and \code{Llama-3.2-1B}).
+
+\begin{table}[t]
+\centering
+\caption{RQ1: Shared-draft branch divergence (30q/suite, $K=4$; \code{Q\%}: queries with $m_g \neq m_u$, \code{Step\%}: mean step divergence) and 8B BF16 token agreement (\code{Agree\%}: all 510q/family, \code{SpecLock[AdaCAD] (PLD)} vs.\ \code{Batched AdaCAD}).}
+\label{tab:div}
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{2.8pt}
+\resizebox{\columnwidth}{!}{\input{generated/tab_exactness_div.tex}}
+\end{table}
+
+\paragraph{8B BF16 Parity \& Logit Drift}
+Table~\ref{tab:div} (rightmost column) reports 8B BF16 token agreement for \code{SpecLock[AdaCAD] (PLD)} vs.\ \code{Batched AdaCAD} across all 510 evaluation queries per model family (1,020 total): \textbf{93.0\%--99.7\%} on \code{Qwen3-8B} and \textbf{86.8\%--99.8\%} on \code{Llama-3.1-8B}. Across the other variants, \code{SpecLock[AdaCAD] (LM)/(Hybrid)} ranges from 91.9\%--99.2\% on \code{Qwen3-8B} and 82.2\%--100.0\% (LM) / 82.6\%--100.0\% (Hybrid) on \code{Llama-3.1-8B} (hitting 100.0\% exact sequence match on \code{Llama-3.1-8B} \code{FaithEval-CF}), while \code{SpecLock[CAD] (LM)} ranges from 93.8\%--99.2\% on \code{Qwen3-8B} and 80.2\%--98.6\% on \code{Llama-3.1-8B}. Against 20-query \code{Serial AdaCAD} subsets (which additionally cross batch-size 1 vs.\ 2 kernels), \code{SpecLock[AdaCAD] (LM)} achieves 81.1\%--100.0\% agreement on \code{Qwen3-8B} and 77.9\%--100.0\% on \code{Llama-3.1-8B}. A 5-query probe comparing serial vs.\ batched prefill and a synthetic 5-token verify block \code{[y0,...,y0]} on raw branch logits measures mean per-query $\max_v |\Delta \ell(v)|$ of 0.48--0.76 on \code{Qwen3-8B} and 0.32--0.60 on \code{Llama-3.1-8B}, consistent with BF16 kernel non-associativity. Because autoregressive rollouts can diverge token-by-token after an early tie-flip, individual BF16 items can exhibit low positional agreement (as seen in archived smoke traces); nevertheless, across all 10 main benchmark cells in Table~\ref{tab:main}, \system{} matches or slightly exceeds its corresponding \code{Batched} target's primary-metric point estimate (which does not establish formal statistical equivalence). On the 40-item \code{Llama-3.1-8B} Rank 5--6 stress test (Table~\ref{tab:rank}), \system{} variants differ by 1/40 item from \code{Batched AdaCAD} (60.0\% vs.\ 62.5\%).
+
+\paragraph{Shared-Draft Branch Acceptance Divergence}
+Table~\ref{tab:div} and Figure~\ref{fig:div_rank}(a) report our shared-draft acceptance-divergence diagnostic (\S\ref{sec:problem}), which tracks coupled trajectories on 30-query subsets per suite and measures how often independent verification against $P_g$ and $P_u$ would accept unequal lengths ($m_g \neq m_u$) on the same draft block. On the four open-ended RAG and conflict suites (\code{HotpotQA-RAG}, \code{NQ-Swap}, \code{FaithEval-Unans}, \code{ConFiQA-MR}), divergence occurs on \textbf{90.0\%--100.0\% of diagnostic queries}, with a \textbf{46.7\%--60.8\% mean per-query macro-step divergence rate}. On \code{Llama-3.1-8B} \code{NQ-Swap}, $\bar{m}_g = 1.96$ vs.\ $\bar{m}_u = 0.99$ (53.3\% mean step divergence); on \code{FaithEval-Unans}, $\bar{m}_g = 2.68$ vs.\ $\bar{m}_u = 1.13$ (60.8\%). Divergence is lower on short multiple-choice \code{FaithEval-CF} ($\sim$9--11 tokens where option text appears in both prompts; 13.3\%--36.7\% of queries). Across every suite and both families, coupled acceptance $\bar{m}_c$ stays within 0.00--0.13 tokens of $\bar{m}_g$, showing why a single grounded drafter aligns well with the coupled target.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{generated/fig_divergence_rank.pdf}
+\caption{(a) Shared-draft divergence on \code{Qwen3-8B} (30q/suite): $\bar{m}_u$ drops below $\bar{m}_g$ on 90\%--100\% of open-ended queries while $\bar{m}_c$ tracks $\bar{m}_g$. (b) Gold-rank stress test on \code{Qwen3-8B} ($n=40$/rank): \code{SpecLock (PLD)} overlaps \code{Batched AdaCAD} identically (85.0\%, 90.0\% abstention).}
+\Description{Two-panel chart on Qwen3-8B: Panel a shows grouped bars of mean accepted tokens per step for grounded, coupled, and ungrounded branches across five benchmarks, with coupled closely matching grounded while ungrounded is lower. Panel b shows Qwen3-8B accuracy and abstention across gold passage ranks 1-2, 3-4, 5-6, and absent, where SpecLock PLD and Batched AdaCAD overlap identically at 85 percent and 90 percent.}
+\label{fig:div_rank}
+\end{figure*}
+
+\subsection{RQ2: Retrieval-Aware and Knowledge-Conflict Faithfulness}
+\label{sec:rq2}
+
+\begin{table*}[t]
+\centering
+\caption{Main RTX~5090 quality (\%, normalized substring accuracy on HotpotQA-RAG, NQ-Swap, ConFiQA-MR; text/letter match on FaithEval-CF; abstention on FaithEval-Unans) and median end-to-end \code{TPS} (tok/s on \code{HotpotQA-RAG}, $N_{\max}=96$, $K=4$) with ratios vs.\ \code{Batched AdaCAD} (\code{vs.\ Bat}) and \code{Standard} (\code{vs.\ Std}). $^\dagger$ marks exploratory paired-bootstrap gain over \code{Standard} (95\% CI lower bound $>0$ and $p<0.05$).}
+\label{tab:main}
+\footnotesize
+\renewcommand{\arraystretch}{0.91}
+\setlength{\tabcolsep}{5.0pt}
+\input{generated/tab_main_results.tex}
+\end{table*}
+
+\paragraph{BM25 Candidate-Pool Retrieval Baseline}
+On \code{HotpotQA-RAG} ($n=80$), Okapi BM25 over each query's 10-passage Wikipedia candidate pool achieves pool-relative \code{Recall@1} $= 43.1\%$, \code{Recall@3} $= 68.8\%$, \code{Recall@5} $= 84.4\%$, \code{MRR} $= 0.925$, and \code{nDCG@5} $= 0.794$ (\code{Recall@10} $= 100\%$ by construction). Thus 15.6\% of supporting hops are absent at Top-5, exposing decoders to imperfect retrieval.
+
+\paragraph{Faithfulness Gains and Mixed Regimes}
+Table~\ref{tab:main} summarizes all ten methods across five suites and both model families:
+\begin{itemize}
+  \item \textbf{Conflict Suppression:} On \code{Llama-3.1-8B}, dual-branch contrastive decoding outperforms \code{Standard} across four suites: \code{HotpotQA-RAG} (+10.0 to +11.3 pts, raw +11.25; CAD $p=0.040$, SpecLock-CAD $p=0.023$, AdaCAD/PLD $p=0.014$, \code{SpecLock[Ada]} LM/Hyb $p=0.0065$), \code{NQ-Swap} (+12.0 to +16.0 pts, $p \le 0.001$, reducing parametric override from 13.3\% to 6.7\% under CAD), \code{FaithEval-CF} (+5.0 to +9.0 pts, $p \le 0.036$), and \code{ConFiQA-MR} (+10.0 to +12.5 pts for CAD/SpecLock-CAD, $p \le 0.025$). On \code{Qwen3-8B}, contrastive decoding yields gains on \code{NQ-Swap} (+4.7 to +10.7 pts, $p \le 0.027$), \code{FaithEval-CF} (+5.0 pts for CAD, $p=0.0395$), and \code{ConFiQA-MR} (+7.5 pts for AdaCAD and SpecLock variants, $p=0.049$; Batched CAD's +6.3 pts CI touches zero). Single-branch \code{DoLa} trails CAD/AdaCAD by 5.0--21.3 pts on \code{ConFiQA-MR} and \code{Llama-3.1-8B} \code{NQ-Swap} (and by 0.7 pts behind AdaCAD on \code{Qwen3-8B} \code{NQ-Swap}) while running slower than \code{Batched AdaCAD} (28.5--39.4 tok/s on HotpotQA; 27.1--40.0 tok/s on NQ-Swap/ConFiQA-MR).
+  \item \textbf{Primary-Metric Point Estimates vs.\ Batched Targets:} Across all 10 model-suite cells in Table~\ref{tab:main}, \code{SpecLock[CAD]} and \code{SpecLock[AdaCAD]} match or slightly exceed their corresponding non-speculative \code{Batched} point estimates (e.g., identical 75.0\% on \code{Qwen3-8B} \code{ConFiQA-MR}; 79.3\% vs.\ 78.0\% on \code{Llama-3.1-8B} \code{NQ-Swap}; identical 64.0\%/74.0\% on \code{FaithEval-CF}; identical 53.0\%/61.0\% on \code{FaithEval-Unans}), and preserve citation F1 (0.793--0.808 on \code{Qwen3-8B} and 0.542--0.744 on \code{Llama-3.1-8B} HotpotQA).
+  \item \textbf{Mixed Contrastive Regimes:} Dual-branch contrast does not uniformly beat \code{Standard}. On \code{FaithEval-Unans}, \code{AdaCAD} slightly trails \code{Standard} abstention on \code{Qwen3-8B} (53.0\% vs.\ 56.0\%) and \code{Llama-3.1-8B} (61.0\% vs.\ 62.0\%), whereas static \code{CAD} raises abstention (58.0\% / 65.0\%). Conversely, on \code{Qwen3-8B} BM25 Top-5 (\code{HotpotQA-RAG}), static \code{CAD} ($\alpha=0.5$) drops to 68.8\% vs.\ \code{Standard}'s 73.8\%, while \code{AdaCAD} adaptively shrinks $\bar{\alpha}=0.181$ (raw 0.1805) to recover 71.3\%--72.5\%. Supporting both targets lets practitioners select CAD or AdaCAD per task without changing the speculative engine.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Gold-passage rank stress test ($n=40$/rank, 6 passages preserving supporting hops; accuracy \% for Ranks 1--6, abstention \% for Absent; mean $\bar{\tau}$ in parentheses).}
+\label{tab:rank}
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\columnwidth}{!}{\input{generated/tab_gold_rank.tex}}
+\end{table}
+
+\paragraph{Gold-Passage Rank \& Distractor Stress Test}
+Table~\ref{tab:rank} and Figure~\ref{fig:div_rank}(b) isolate position sensitivity in a controlled 6-passage context where all supporting hops appear at specified ranks (or are omitted). On \code{Qwen3-8B}, \code{Standard} drops from Rank 1--2 (85.0\%) to Ranks 3--6 (82.5\%) with 87.5\% absent-evidence abstention; fixed \code{CAD} drops to 77.5\% at Rank 3--4, consistent with distractor amplification. By contrast, \code{AdaCAD} and all three \system{} drafters hold a flat \textbf{85.0\% across every rank} with \textbf{90.0\%} abstention. On \code{Llama-3.1-8B}, \code{Standard} under-answers (50.0\%/52.5\%/47.5\%), which \code{CAD} raises by +17.5 to +20.0 pts (70.0\%/70.0\%/65.0\%) and \code{AdaCAD}/\system{} raises by +2.5 to +15.0 pts while keeping 92.5\% abstention. \code{SpecLock (PLD)} acceptance $\bar{\tau}$ declines smoothly as gold passages move deeper ($0.65 \to 0.62 \to 0.59$ on \code{Qwen3-8B}; $0.68 \to 0.61 \to 0.56$ on \code{Llama-3.1-8B}) while maintaining 41.4--56.6 tok/s on present-gold ranks and 35.8--44.1 tok/s when gold evidence is absent.
+
+\subsection{RQ3: End-to-End Speedup, Drafter Trade-Offs, and Scaling}
+\label{sec:rq3}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{generated/fig_throughput_ksweep.pdf}
+\caption{(a) Median throughput on \code{HotpotQA-RAG}: \code{SpecLock[AdaCAD] (PLD)} is fastest among contrastive methods (1.37$\times$--1.46$\times$ over \code{Batched AdaCAD}, beating \code{Standard}). (b) $K \in \{1,4,8\}$ and Top-10 scaling (\code{Llama-3.1-8B}): \code{SpecLock (PLD)} reaches 57.8 tok/s ($K=8$) and 1.42$\times$ at Top-10; eager \code{Draft-LM} peaks at $K=4$.}
+\Description{Two-panel throughput chart: Panel a shows grouped bars comparing Qwen3-8B and Llama-3.1-8B throughput across six methods, with SpecLock PLD as the fastest contrastive method at 45 and 58 tokens per second (single-branch Std+Spec PLD, in Table 2, remains faster without contrast). Panel b shows Llama-3.1-8B throughput across K=1, 4, 8 for Top-5 and K=4 for Top-10, with SpecLock PLD as the fastest contrastive method everywhere, peaking at 57.8 tokens per second.}
+\label{fig:throughput}
+\end{figure*}
+
+\paragraph{\code{SpecLock (PLD)} Speedup Across Multi-Sentence Suites}
+Figure~\ref{fig:throughput}(a) and Table~\ref{tab:main} summarize throughput across suites. Across \code{HotpotQA-RAG}, both \code{FaithEval} splits, and \code{ConFiQA-MR}, zero-parameter \code{SpecLock[AdaCAD] (PLD)} is the fastest contrastive method on both families:
+\begin{itemize}
+  \item \textbf{\code{Qwen3-8B}:} \code{SpecLock[AdaCAD] (PLD)} reaches \textbf{45.1 tok/s} on \code{HotpotQA-RAG} (1.46$\times$ \code{Batched AdaCAD} at 30.8, 1.53$\times$ lower median latency 1160 vs.\ 1771~ms, and \textbf{1.18$\times$ faster than single-branch \code{Standard}} at 38.2), \textbf{43.7 tok/s} on \code{FaithEval-CF} (\textbf{1.68$\times$} \code{Batched}, 1.30$\times$ \code{Standard}), \textbf{42.4 tok/s} on \code{FaithEval-Unans} (\textbf{1.42$\times$} \code{Batched}, 1.19$\times$ \code{Standard}), and \textbf{50.5 tok/s} on \code{ConFiQA-MR} (\textbf{1.69$\times$} \code{Batched}, \textbf{1.41$\times$} \code{Standard}).
+  \item \textbf{\code{Llama-3.1-8B}:} \code{SpecLock[AdaCAD] (PLD)} reaches \textbf{57.6 tok/s} on \code{HotpotQA-RAG} (\textbf{1.37$\times$} \code{Batched}, 1.54$\times$ lower median latency 740 vs.\ 1142~ms, \textbf{1.10$\times$ faster than \code{Standard}}), \textbf{52.7 tok/s} on \code{FaithEval-CF} (\textbf{1.55$\times$} \code{Batched}, 1.11$\times$ \code{Standard}), \textbf{59.3 tok/s} on \code{FaithEval-Unans} (\textbf{1.36$\times$} \code{Batched}, 1.08$\times$ \code{Standard}), and \textbf{69.5 tok/s} on \code{ConFiQA-MR} (\textbf{1.59$\times$} \code{Batched}, \textbf{1.26$\times$} \code{Standard}).
+\end{itemize}
+On short-answer \code{NQ-Swap} (mean 13--17 tokens), fixed prefill cost ($\sim$45~ms TTFT), short decode horizon, and lower suffix-lookup acceptance ($\bar{\tau}=0.20$--$0.32$) limit speculative gains: \code{SpecLock (PLD)} achieves 1.12$\times$ median TPS on \code{Qwen3-8B} (33.9 vs.\ 30.2 tok/s; median latency 462 vs.\ 551~ms) and 0.99$\times$ median TPS on \code{Llama-3.1-8B} (41.3 vs.\ 41.6 tok/s, while reducing median latency 1.20$\times$, 217 vs.\ 261~ms, and still trailing \code{Standard}'s 54.9 tok/s).
+
+\paragraph{Drafter Layer-Depth Bottleneck: Shallow vs.\ Deep Draft Models}
+Comparing \code{Draft-LM} across model families illustrates Regime~3 of Proposition~\ref{prop:roofline}. On \code{Llama-3.1-8B + Llama-3.2-1B} (16 draft vs.\ 32 target layers, 0.50$\times$ depth ratio), \code{SpecLock (LM)} and \code{Hybrid} beat \code{Batched AdaCAD} on all multi-sentence suites (49.2--50.7 and 50.5--58.0 vs.\ 42.0--43.8 tok/s, \textbf{1.15$\times$--1.32$\times$}). Conversely, on \code{Qwen3-8B + Qwen3-0.6B} (28 draft vs.\ 36 target layers, 0.78$\times$ depth ratio), despite high acceptance ($\bar{\tau} = 2.40$--$3.41$, 62.7\%--95.5\% acceptance rate for \code{SpecLock[AdaCAD] (LM)}), running $K=4$ eager draft steps launches $4 \times 28 = 112$ draft layers against 36 target layers, making \code{Draft-LM} slower than \code{Batched AdaCAD} on four of five suites (26.1--29.5 vs.\ 29.8--30.8 tok/s; faster only on \code{FaithEval-CF}, 26.9 vs.\ 26.0). Zero-layer \code{RAG-PLD} avoids draft launches and is fastest on both architectures.
+
+\paragraph{Horizon $K$ Scaling, Top-10 Long Context, and Effect of \code{AdaCAD} on \code{RAG-PLD} Acceptance}
+Figure~\ref{fig:throughput}(b) plots $K \in \{1,4,8\}$ and Top-10 scaling ($n=25$ HotpotQA queries; $\sim$2,150 prompt tokens at Top-10, 2,180 Qwen3 / 2,116 Llama-3 on the profiled query). Because \code{RAG-PLD} has near-zero per-step draft cost and slow verification growth, \code{SpecLock (PLD)} improves monotonically across $K = 1 \to 4 \to 8$ on both families (\code{Qwen3-8B}: $37.3 \to 43.8 \to 44.7$ tok/s; \code{Llama-3.1-8B}: $50.2 \to 55.8 \to 57.8$ tok/s), whereas \code{SpecLock (LM)} peaks at $K=4$ (48.8 tok/s on \code{Llama-3.1-8B}) and drops at $K=8$ (40.4 tok/s). On Top-10 long contexts, \code{SpecLock (PLD)} sustains \textbf{1.44$\times$} speedup on \code{Qwen3-8B} (39.7 vs.\ 27.5 tok/s; 1386 vs.\ 2097~ms) and \textbf{1.42$\times$} on \code{Llama-3.1-8B} (52.6 vs.\ 37.0 tok/s; 841 vs.\ 1206~ms), while \code{Llama-3.1-8B} accuracy increases by +16.0 pts over \code{Standard} (68.0\% vs.\ 52.0\%, exploratory $p=0.0525$). Comparing \code{RAG-PLD} acceptance with and without contrast, \code{AdaCAD} lifts \code{RAG-PLD} acceptance over \code{Std+Spec (PLD)} on \code{Qwen3-8B} \code{HotpotQA} ($0.59 \to 0.65$, +9.1\% from unrounded $0.5915 \to 0.6453$), $K=8$ ($0.71 \to 0.80$), Top-10 ($0.73 \to 0.75$), and \code{FaithEval}. On \code{Llama-3.1-8B}, \code{AdaCAD} raises \code{RAG-PLD} acceptance by \textbf{+32.9\%} at Top-10 ($0.6074 \to 0.8071$, raising context lookup hits from 5.6 to 11.8/query), whereas on Top-5 \code{Std+Spec (PLD)} shows higher acceptance ($0.64$ vs.\ $0.59$) alongside a 50.0\% \code{Standard} abstention rate.
+
+\begin{table}[t]
+\centering
+\caption{Peak PyTorch allocated VRAM (GiB, 1 query/ctx at Top-5 $\sim$1.1k / Top-10 $\sim$2.1k tok in a dual-model process) and stochastic decoding ($T=0.7$, 3 seeds $\times$ 20 HotpotQA queries). \code{SpecLock (PLD)} adds 0.00~GiB KV/activation memory and speeds up sampling 1.42$\times$--1.50$\times$.}
+\label{tab:vram_stoch}
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{2.8pt}
+\resizebox{\columnwidth}{!}{\input{generated/tab_vram_stoch.tex}}
+\end{table}
+
+\paragraph{Incremental Memory Footprint \& Stochastic ($T=0.7$) Decoding}
+Table~\ref{tab:vram_stoch} reports memory profiling and sampled generation. Measuring \code{torch.cuda.max\_memory\_allocated()} inside our dual-model-loaded process, \code{SpecLock (PLD)} adds \textbf{0.00~GiB} incremental KV/activation memory over \code{Batched AdaCAD} on Top-5 (17.43 / 18.15~GiB) and Top-10 (18.30 / 18.89~GiB), whereas \code{Draft-LM}/\code{Hybrid} allocate +0.28--0.79~GiB (and standalone \code{RAG-PLD} omits draft weights entirely). Under stochastic sampling ($T=0.7$, 3 seeds $\times$ 20 queries = 60 runs/method), all three \system{} drafters match or exceed \code{Batched AdaCAD} accuracy (75.0\% vs.\ 70.0\% on \code{Qwen3-8B}; 63.3\% vs.\ 61.7\% \code{Batched} and 53.3\% \code{Standard} on \code{Llama-3.1-8B}), while \code{SpecLock (PLD)} accelerates stochastic \code{Batched AdaCAD} by \textbf{1.50$\times$} on \code{Qwen3-8B} (44.2 vs.\ 29.4 tok/s) and \textbf{1.42$\times$} on \code{Llama-3.1-8B} (59.2 vs.\ 41.7 tok/s), exercising the point-mass residual sampler on GPU (without a GPU TV test).
+
+\subsection{RQ4: Global-Corpus RAG, 5-Repeat CIs, and \code{torch.compile} Ablation}
+\label{sec:rq4}
+To remove the candidate-pool, single-run, and eager-only boundaries of Tables~\ref{tab:main}--\ref{tab:vram_stoch}, we run three hardware-separated evaluations on an \textbf{NVIDIA RTX~PRO~5000~72GB} (\code{PyTorch 2.16}, \code{Transformers 5.27}, \code{allow\_tf32=False}, Table~\ref{tab:global_pro5000}).
+
+\begin{table*}[t]
+\centering
+\caption{Hardware-separated suite (RTX~PRO~5000~72GB; separate from RTX~5090 Tables~\ref{tab:main}--\ref{tab:vram_stoch}). \textbf{(a)}~Global 66,581-passage \code{HotpotQA} IR (7,405q; Hybrid RRF beats BM25 on all 5 metrics and Dense on R@5/10/20, nDCG@10, $p{=}0.0001$). \textbf{(b)}~Global Top-5 ($\sim$0.7k) \& Top-20-4k ($\sim$2.8--2.9k) 5-repeat profiling ($n{=}80\times 5$, \code{recompute\_bootstrap.py}, Holm within each family$\times$ctx over 9 contrasts, half-up 0.1\%). \textbf{(c)}~\code{torch.compile} on \code{SpecLock[Ada] (LM)} ($n{=}25\times 5$, 0 warmup graph breaks).}
+\label{tab:global_pro5000}
+\scriptsize
+\renewcommand{\arraystretch}{0.89}
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{@{}lrrrrr|llrrrc@{}}
+\toprule
+\multicolumn{6}{@{}l|}{\textbf{(a) Global 66,581-Passage HotpotQA IR (7,405 Queries)}} & \multicolumn{6}{l@{}}{\textbf{(c) Counterbalanced \code{torch.compile} (\code{SpecLock-LM}, 25q $\times$ 5rep)}} \\
+\cmidrule(r){1-6}\cmidrule(l){7-12}
+\textbf{Retriever} & \textbf{R@5} & \textbf{R@10} & \textbf{R@20} & \textbf{nDCG@10} & \textbf{MRR@1k} & \textbf{Family / Variant} & \textbf{Status} & \textbf{TPS} & \textbf{ms} & \textbf{Geo Spd [95\% CI]} & \textbf{vs Eager} \\
+\midrule
+BM25 (inv.\ idx) & 69.2 & 78.6 & 84.7 & 71.8 & 85.3 & Qwen3 Eager (28L draft) & OK & 49.1 & 952 & 1.00$\times$ & 25/25 \\
+Dense (\code{bge-s}) & 78.2 & 83.5 & 87.1 & 79.7 & 91.0 & Qwen3 Comp.\ Draft (\code{def}) & OK & \textbf{72.1} & \textbf{663} & \textbf{1.43$\times$} [1.41, 1.45] & \textbf{25/25} \\
+\textbf{Hybrid RRF} & \textbf{80.3} & \textbf{87.0} & \textbf{90.9} & \textbf{80.9} & \textbf{91.3} & Qwen3 Comp.\ D+T (\code{def}) & OK & 72.8 & 687 & 1.43$\times$ [1.39, 1.46] & 23/25 \\
+\multicolumn{6}{@{}l|}{\scriptsize 73,700$\to$66,581 unique (5 title collisions); 18,005/18,005 facts mapped.} & Llama3 Eager (16L draft) & OK & 69.2 & 594 & 1.00$\times$ & 25/25 \\
+\multicolumn{6}{@{}l|}{\scriptsize Dense FP32 512-tok trunc.\ 0.16\%; RRF depth 1000 ($k{=}60$).} & Llama3 Comp.\ Draft (\code{def}) & OK & 73.8 & 552 & 1.08$\times$ [1.06, 1.09] & \textbf{25/25} \\
+\multicolumn{6}{@{}l|}{\scriptsize Full 8B FP32 audit: \textbf{15/15} exact on Qwen3 \& Llama3 (\textbf{150/150}).} & Llama3 Comp.\ D+T (\code{def}) & OK & \textbf{75.3} & \textbf{532} & \textbf{1.12$\times$} [1.07, 1.19] & 21/25 \\
+\bottomrule
+\end{tabular}
+
+\vspace{2pt}
+\begin{tabular}{@{}llrrrrrrrrr@{}}
+\toprule
+\multicolumn{11}{@{}l}{\textbf{(b) Global Hybrid-RRF Top-5 (med.\ 691--708 tok) \& Top-20-4k (med.\ 2,775--2,915 tok, $\le$4,057): 5-Repeat Paired Bootstrap (RTX~PRO~5000~72GB)}} \\
+\midrule
+\textbf{Family / Ctx} & \textbf{Method} & \textbf{Acc} & \textbf{CiteF1} & \textbf{TPS} & \textbf{Lat\,(ms)} & \textbf{TTFT} & \textbf{$\bar{\tau}$} & \textbf{vs Match Bat [95\% CI]} & \textbf{vs Std [95\% CI]} & \textbf{$p_{\mathrm{Holm}}$ (Bat/Std)} \\
+\midrule
+Qwen3 Top-5 & \code{Standard} & 71.3 & 79.4 & 59.0 & 869 & 62 & --- & --- & 1.00$\times$ & --- \\
+Qwen3 Top-5 & \code{Batched AdaCAD} & 73.8 & 81.9 & 46.3 & 1176 & 126 & --- & 1.00$\times$ & --- & --- \\
+Qwen3 Top-5 & \textbf{\code{SpecLock[Ada] (PLD)}} & \textbf{73.8} & \textbf{81.9} & \textbf{64.5} & \textbf{799} & 126 & 0.61 & \textbf{1.41$\times$} [1.36, 1.46] & 1.07$\times$ [1.01, 1.13] & .0009 / .0585 \\
+Qwen3 Top-5 & \code{SpecLock[CAD] (PLD)} & 70.0 & 84.1 & 66.0 & 809 & 126 & 0.62 & 1.41$\times$ [1.36, 1.46] & 1.08$\times$ [1.01, 1.15] & .0009 / .0604 \\
+\midrule
+Llama3 Top-5 & \code{Standard} & 68.8 & 71.0 & 62.4 & 632 & 58 & --- & --- & 1.00$\times$ & --- \\
+Llama3 Top-5 & \code{Batched AdaCAD} & 65.0 & 79.2 & 49.0 & 801 & 114 & --- & 1.00$\times$ & --- & --- \\
+Llama3 Top-5 & \textbf{\code{SpecLock[Ada] (PLD)}} & 65.0 & 78.8 & \textbf{67.9} & \textbf{606} & 114 & 0.63 & \textbf{1.40$\times$} [1.35, 1.47] & 1.08$\times$ [1.00, 1.16] & .0009 / .1260 \\
+Llama3 Top-5 & \code{SpecLock[CAD] (PLD)} & 60.0 & \textbf{80.3}$^\ast$ & 67.9 & 606 & 114 & 0.62 & 1.39$\times$ [1.33, 1.45] & 1.05$\times$ [0.98, 1.14] & .0009 / .3382 \\
+\midrule
+Qwen3 Top-20 & \code{Standard} & 76.3 & 82.5 & 47.7 & 1036 & 249 & --- & --- & 1.00$\times$ & --- \\
+Qwen3 Top-20 & \code{Batched AdaCAD} & 71.3 & 80.0 & 26.4 & 1757 & 647 & --- & 1.00$\times$ & --- & --- \\
+Qwen3 Top-20 & \textbf{\code{SpecLock[Ada] (PLD)}} & 71.3 & 79.2 & \textbf{32.6} & \textbf{1362} & 648 & 0.72 & \textbf{1.25$\times$} [1.22, 1.27] & 0.73$\times$ [0.70, 0.76] & .0009 / .0009 \\
+Qwen3 Top-20 & \code{SpecLock[CAD] (PLD)} & 70.0 & 82.7 & 32.4 & 1409 & 647 & 0.68 & 1.23$\times$ [1.20, 1.26] & 0.72$\times$ [0.68, 0.75] & .0009 / .0009 \\
+\midrule
+Llama3 Top-20 & \code{Standard} & 76.3 & 68.0 & 47.9 & 810 & 227 & --- & --- & 1.00$\times$ & --- \\
+Llama3 Top-20 & \code{Batched AdaCAD} & 65.0 & 72.6 & 27.0 & 1313 & 556 & --- & 1.00$\times$ & --- & --- \\
+Llama3 Top-20 & \textbf{\code{SpecLock[Ada] (PLD)}} & 65.0 & 71.6 & \textbf{32.9} & \textbf{1090} & 556 & 0.72 & \textbf{1.23$\times$} [1.20, 1.27] & 0.71$\times$ [0.67, 0.75] & .0009 / .0009 \\
+Llama3 Top-20 & \code{SpecLock[CAD] (PLD)} & 66.3 & \textbf{79.9}$^\ast$ & 33.7 & 1177 & 556 & 0.76 & 1.25$\times$ [1.21, 1.30] & 0.66$\times$ [0.62, 0.71] & .0009 / .0009 \\
+\bottomrule
+\multicolumn{11}{@{}l@{}}{\scriptsize $^\ast$Holm-corrected \code{CiteF1} gain vs.\ \code{Standard}: Llama3 Top-5 \code{SpecLock[CAD]} +9.4 pts ($p_{\mathrm{Holm}}{=}.0248$); Top-20 +11.9 pts ($p_{\mathrm{Holm}}{=}.0081$). Matching \code{Batched CAD} TPS: 46.3/48.9/26.8/28.2. Drift $\le$2.94\%.}
+\end{tabular}
+\end{table*}
+
+\paragraph{Global 66,581-Passage Retrieval \& 5-Repeat Top-5 / Top-20-4k Regimes}
+Deduplicating 73,700 \code{HotpotQA} validation passages by normalized \code{(title, text)} yields \textbf{66,581 unique passages} (5 title collisions; 18,005/18,005 facts mapped). Across 7,405 queries (Table~\ref{tab:global_pro5000}(a)), 1000-deep Hybrid RRF ($k{=}60$)~\cite{cormack2009rrf} combining inverted-index BM25 and FP32 \code{bge-small-en-v1.5}~\cite{xiao2024cpack} (0.16\% 512-tok truncation) reaches \textbf{80.3\% \code{R@5} / 90.9\% \code{R@20} / 80.9\% \code{nDCG@10}}, beating BM25 (+6.1--11.1 pts, $p{=}0.0001$) and Dense on \code{R@5/10/20} and \code{nDCG@10} (+1.2--3.7 pts, $p{=}0.0001$; \code{MRR@1k} +0.3 pts, $p{=}0.174$); on the 80 generation queries, depth-1000 and depth-5000 Top-20 rankings agree exactly on 65\% (all generation runs use depth 1000, retaining 80/80 gold within 4,096 tokens). Across 5 Latin-square repeats (Table~\ref{tab:global_pro5000}(b)):
+(1)~At \textbf{Top-5} ($\sim$0.7k tok), \code{SpecLock[AdaCAD] (PLD)} achieves \textbf{1.41$\times$} ([1.36, 1.46], \code{Qwen3}) and \textbf{1.40$\times$} ([1.35, 1.47], \code{Llama3}) geo-mean speedup over \code{Batched AdaCAD} ($p_{\mathrm{Holm}}{=}0.0009$; 98.4\%--98.5\% BF16 agreement; $\Delta\text{Acc}{=}0.0$), edging out \code{Standard} by 1.07$\times$--1.08$\times$ (raw $p \le 0.042$; $p_{\mathrm{Holm}} \in \{0.059, 0.126\}$).
+(2)~At \textbf{Top-20-4k} ($\sim$2.8--2.9k tok), acceptance rises ($\bar{\tau} = 0.68$--$0.76$), sustaining \textbf{1.23$\times$--1.25$\times$} speedup over matching \code{Batched} targets ($p_{\mathrm{Holm}}{=}0.0009$; 99.1\%--99.2\% AdaCAD agreement), yet padded dual-branch prefill climbs to 556--648~ms vs.\ 227--249~ms for \code{Standard}, causing end-to-end latency to trail \code{Standard} (0.66$\times$--0.73$\times$), consistent with Proposition~\ref{prop:roofline}'s prefill-dominated regime. On non-conflicting Top-20 contexts with high distractor density, \code{Standard} yields higher raw substring accuracy (76.3\% vs.\ 65.0\%--71.3\%, non-significant after Holm correction, $p_{\mathrm{Holm}} \ge 0.061$), whereas \code{SpecLock[CAD] (PLD)} significantly lifts \code{Llama-3.1-8B} citation F1 (+9.4 pts at Top-5, $p_{\mathrm{Holm}}{=}0.0248$; +11.9 pts at Top-20, $p_{\mathrm{Holm}}{=}0.0081$).
+
+\paragraph{Compile Sensitivity Under Layer-Depth Overhead}
+Table~\ref{tab:global_pro5000}(c) tests \code{torch.compile} sensitivity (\S\ref{sec:rq3}) across 25 Top-5 queries $\times$ 5 interleaved repeats (5-length warmup, 0 warmup graph breaks). Compiling \emph{only} the draft (\code{mode="default"}, \code{dynamic=True}, 5/5 warmup frames) speeds up \code{SpecLock[AdaCAD] (LM)} by \textbf{1.43$\times$} ([1.41, 1.45], $49.1 \to 72.1$ tok/s, +0.08~GiB) on 28-layer \code{Qwen3-0.6B} vs.\ \textbf{1.08$\times$} ([1.06, 1.09], $69.2 \to 73.8$ tok/s, +0.00~GiB) on 16-layer \code{Llama-3.2-1B}, keeping \textbf{25/25 exact parity} on both families. Compiling draft+target yields 1.43$\times$/1.12$\times$ (23/25, 21/25 exact; 1/2 warmup frames); \code{reduce-overhead} fails in warmup with an overwritten CUDA Graph output error under HF \code{DynamicCache}.
+
+\subsection{Limitations and Practical Guidance}
+\system{} speeds up decode ($T_{\mathrm{step}}$), not dual-branch prefill ($T_{\mathrm{pre},2}$): at Top-20 ($\sim$3k tok) padded prefill dominates vs.\ \code{Standard}, making prefix sharing/chunked prefill orthogonal next steps. Also, \code{reduce-overhead} needs static KV buffers; our global corpus covers 66,581 \code{HotpotQA} passages (not web-scale); and RTX~5090 tables are single-run (complemented by 5-repeat RTX~PRO~5000 CIs). Practically, \code{SpecLock (PLD)} ($K{=}4$--$8$) is our strongest zero-incremental-VRAM default in evaluated regimes up to $\sim$1--2k tok, while \code{torch.compile} makes deep \code{Draft-LM} competitive when loaded.
+
+\section{Related Work}
+\label{sec:related}
+Knowledge conflicts in RAG are well studied~\cite{lewis2020rag,longpre2021entity,liu2024lostinthemiddle,ming2025faitheval}. Context-DPO~\cite{bi2024contextdpo} requires fine-tuning, whereas training-free methods include Contrastive Decoding~\cite{li2023cd}, DoLa~\cite{chuang2024dola}, CAD~\cite{shi2024cad}, and AdaCAD~\cite{wang2025adacad}; to our knowledge, prior work does not formulate lockstep speculative decoding for dual-branch context-aware targets.
+Speculative decoding~\cite{leviathan2023speculative,chen2023speculative} accelerates single-branch decoding via small drafts, EAGLE~\cite{li2024eagle}, or lookup (PLD~\cite{saxena2023pld}, REST~\cite{he2024rest}). SCD~\cite{yuan2024scd} contrasts a small draft against an expert for fluency rather than same-model context faithfulness, whereas \system{} verifies one shared draft against the coupled dual-branch target with zero extra target passes.
+
+\section{Conclusion}
+\label{sec:conclusion}
+We presented \system{}, a training-free coupled speculative decoder for dual-branch \code{CAD} and \code{AdaCAD} in RAG. Using a single-temperature target contract, delayed-materialization dual-KV state machine, and evidence-first drafting, it preserves the target under exact arithmetic (48 greedy configs / 144 checks, 36,000 stochastic trajectories, and full-8B FP32 audits: 15/15 exact on \code{Qwen3-8B+0.6B} and \code{Llama-3.1-8B+1B}, 150/150 comparisons). On RTX~5090, \code{SpecLock[AdaCAD] (PLD)} speeds up \code{Batched AdaCAD} by 1.36$\times$--1.69$\times$ across \code{HotpotQA-RAG}, \code{FaithEval}, and \code{ConFiQA-MR} (1.08$\times$--1.41$\times$ over \code{Standard}) with no lower primary-metric point estimates across 10 cells. On the 66,581-passage global \code{HotpotQA} Hybrid-RRF corpus (5-repeat bootstrap, RTX~PRO~5000~72GB), it sustains 1.40$\times$--1.41$\times$ speedup at Top-5 and 1.23$\times$--1.25$\times$ at Top-20-4k (consistent with the padded-prefill regime vs.\ \code{Standard}), while \code{torch.compile} reduces eager deep-draft overhead (+43.5\% on 28-layer \code{Qwen3-0.6B}, 25/25 exact parity).
+
+\section*{Reproducibility and Artifact Availability}
+An anonymized reproduction artifact containing the \system{} engine, 68 conformance/PyTorch/bootstrap tests (\code{pytest -v tests/}), global 66,581-passage BM25/Dense/Hybrid-RRF scripts, zero-PyTorch offline \code{recompute\_bootstrap.py}, RTX~5090 derived summaries, and RTX~PRO~5000~72GB raw 5-repeat JSONL logs with SHA-256 manifests is available at \url{https://anonymous.4open.science/r/speclock-cad-artifact-BF63/}.
+
+\section*{Disclosure of Generative AI Usage}
+In accordance with the ACM Policy on Authorship~\cite{acm2026authorship} and the SIGIR~2027 generative AI policy~\cite{sigir2027policies}, open-weights LLMs (\code{Qwen3}, \code{Llama-3}) serve strictly as the systems under evaluation in this study. Two generative AI assistants (\code{Google Gemini} and \code{StepFun Step 5}) were used under author supervision for implementation scaffolding, test authoring, auditing of proofs, code, and empirical tables, and manuscript editing. No generative AI tool is listed as an author; the author verified the proofs, tests, citations, and scripts and assumes full responsibility for all content.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,46 @@
+{
+  "qwen3_8b": {
+    "hotpotqa_bm25_top5": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": -0.0625, "p_value": 0.265, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": -0.0375, "p_value": 0.6365, "vs_bat_delta": 0.0125, "vs_bat_ci": [0.0, 0.0375]}
+    },
+    "nq_swap": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.0133, "p_value": 0.015, "vs_bat_delta": 0.0067, "vs_bat_ci": [0.0, 0.02]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.0133, "p_value": 0.027, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]}
+    },
+    "faitheval_cf": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.0, "p_value": 0.129, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.0, "p_value": 0.129, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]}
+    },
+    "faitheval_unans": {
+      "speclock_adacad_pld_vs_standard_abstain": {"ci_low": -0.08, "p_value": 0.322, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_abstain": {"ci_low": -0.08, "p_value": 0.322, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]}
+    },
+    "confiqa_mr": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.0125, "p_value": 0.049, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.0125, "p_value": 0.049, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]}
+    }
+  },
+  "llama3_8b": {
+    "hotpotqa_bm25_top5": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.025, "p_value": 0.014, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.0375, "p_value": 0.0065, "vs_bat_delta": 0.0125, "vs_bat_ci": [0.0, 0.0375]}
+    },
+    "nq_swap": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.06, "p_value": 0.0005, "vs_bat_delta": 0.0133, "vs_bat_ci": [0.0, 0.0333]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.06, "p_value": 0.0005, "vs_bat_delta": 0.0067, "vs_bat_ci": [0.0, 0.02]}
+    },
+    "faitheval_cf": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.01, "p_value": 0.036, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.01, "p_value": 0.036, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]}
+    },
+    "faitheval_unans": {
+      "speclock_adacad_pld_vs_standard_abstain": {"ci_low": -0.06, "p_value": 0.848, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]},
+      "speclock_adacad_hybrid_vs_standard_abstain": {"ci_low": -0.06, "p_value": 0.848, "vs_bat_delta": 0.0, "vs_bat_ci": [0.0, 0.0]}
+    },
+    "confiqa_mr": {
+      "speclock_adacad_pld_vs_standard_sub": {"ci_low": 0.0, "p_value": 0.0675, "vs_bat_delta": 0.025, "vs_bat_ci": [0.0, 0.0625]},
+      "speclock_adacad_hybrid_vs_standard_sub": {"ci_low": 0.0, "p_value": 0.0625, "vs_bat_delta": 0.0375, "vs_bat_ci": [-0.0125, 0.0875]}
+    }
+  }
+}
